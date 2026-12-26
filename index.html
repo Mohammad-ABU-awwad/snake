@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>تحدي الثعابين - أونلاين</title>
+<style>
+  * { box-sizing:border-box; }
+  body { overscroll-behavior:none; touch-action:manipulation; margin:0; padding:12px 16px; min-height:100vh; background:radial-gradient(circle at top,#2a1d45,#0a0e17); color:#fff; font-family:system-ui,sans-serif; text-align:center; user-select:none; -webkit-user-select:none; }
+  .wrap { margin:auto; max-width:min(420px,56vh); display:flex; flex-direction:column; gap:10px; }
+  h1 { margin:0; font-size:20px; color:#ff8fc7; text-shadow:0 0 12px #ff4fa3; }
+  canvas { width:100%; aspect-ratio:1; border-radius:14px; touch-action:none; }
+  button { border:0; border-radius:12px; background:#ffffff22; color:#fff; font:inherit; padding:10px; touch-action:manipulation; }
+  .pad { display:grid; grid-template-columns:repeat(3,72px); gap:6px; justify-content:center; direction:ltr; }
+  .pad button { height:52px; font-size:20px; }
+  #hud { display:flex; justify-content:space-between; font-size:15px; }
+  input, select { width:100%; border:0; border-radius:12px; padding:10px; font:inherit; font-size:16px; }
+  #setup { display:flex; flex-direction:column; gap:8px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>✨ تحدي الثعابين ✨</h1>
+  <div id="setup">
+    <input id="name" maxlength="12" placeholder="اكتب اسمك">
+    <select id="gender">
+      <option value="">اختر الجنس</option>
+      <option value="f">أنثى</option>
+      <option value="m">ذكر</option>
+    </select>
+    <button id="create">🎮 إنشاء غرفة</button>
+  </div>
+  <button id="share" hidden>📨 إرسال رابط الدعوة</button>
+  <div id="msg">اكتب اسمك واختر الجنس</div>
+  <div id="hud"><span id="p0"></span><span id="p1"></span></div>
+  <canvas id="game" width="600" height="600"></canvas>
+  <button id="again" hidden>🔄 جولة جديدة</button>
+  <div class="pad">
+    <span></span><button data-d="0,-1">▲</button><span></span>
+    <button data-d="-1,0">◀</button><button data-d="0,1">▼</button><button data-d="1,0">▶</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('game').getContext('2d');
+const N = 20, S = 30, PREFIX = 'snake-duel-game-';
+let players = [], me = null;
+
+// اللون حسب الجنس، ولون مختلف إذا تشابه اللاعبان
+function colorsFor(list) {
+  const c = list.map(p => p.gender === 'f' ? '#ff6fb5' : '#4fc3ff');
+  if (c[0] === c[1]) c[1] = list[1].gender === 'f' ? '#b388ff' : '#5ee08a';
+  return c;
+}
+
+function profile(d) {
+  return {name: String(d.name || '').trim().slice(0, 12) || 'لاعب', gender: d.gender === 'f' ? 'f' : 'm'};
+}
+const ICONS = {apple:'🍎', gold:'🌟', shield:'🛡️', double:'💎', rock:'🪨'};
+
+let peer, conn, host = false, game = null, timer = null;
+let previous = null, stamp = 0, away = false;
+const TICK = 150;
+const now = () => Date.now();
+let room = new URLSearchParams(location.search).get('room');
+
+const say = t => $('msg').textContent = t;
+const same = (a, b) => a && b && a.x === b.x && a.y === b.y;
+const has = (list, c) => list.some(p => same(p, c));
+
+/* ---------- منطق اللعبة (يعمل على جهاز صاحب الغرفة) ---------- */
+function spawn(p, i) {
+  const y = i ? 14 : 5, d = i ? -1 : 1, x = i ? 15 : 4;
+  p.body = [{x, y}, {x:x-d, y}, {x:x-2*d, y}];
+  p.dir = {x:d, y:0};
+  p.queue = [];
+  p.shield = 20;
+  game.rocks = game.rocks.filter(r => Math.abs(r.y - y) > 1);
+}
+
+function freeCell() {
+  const used = [...game.rocks, ...game.items, ...game.players.flatMap(p => p.body || [])];
+  const free = [];
+  for (let x = 0; x < N; x++)
+    for (let y = 0; y < N; y++) if (!has(used, {x, y})) free.push({x, y});
+  return free[Math.floor(Math.random() * free.length)];
+}
+
+function addItem(type, life) {
+  const c = freeCell();
+  if (c) game.items.push({...c, type, life});
+}
+
+function newRound() {
+  clearInterval(timer);
+  game = {players:[{score:0, lives:3, double:0}, {score:0, lives:3, double:0}], rocks:[], items:[], tick:0, count:25, over:''};
+  game.players.forEach(spawn);
+  addItem('apple');
+  previous = null;
+  timer = setInterval(step, TICK);
+  sync();
+}
+
+function step() {
+  const g = game;
+  if (g.over) return;
+  // اللعبة تعمل فقط والطرفان داخلها
+  const paused = away || document.hidden;
+  if (paused) {
+    if (!g.paused) { g.paused = true; sync(); }
+    return;
+  }
+  if (g.paused) { g.paused = false; g.count = 20; }
+  if (g.count > 0) { g.count--; previous = null; return sync(); }
+  g.tick++;
+  // نحفظ المواقع السابقة لرسم حركة انسيابية
+  previous = g.players.map(p => p.body.map(c => ({...c})));
+
+  const heads = g.players.map(p => {
+    if (p.queue.length) p.dir = p.queue.shift();
+    return {x: p.body[0].x + p.dir.x, y: p.body[0].y + p.dir.y};
+  });
+  const eats = heads.map(h => g.items.some(it => it.type === 'apple' && same(it, h)));
+  const bodies = g.players.map((p, i) => eats[i] ? p.body : p.body.slice(0, -1));
+
+  // نحسب الاصطدامات للاثنين معاً قبل التحريك، لضمان العدل
+  const crash = heads.map((h, i) => {
+    const wall = h.x < 0 || h.y < 0 || h.x >= N || h.y >= N;
+    if (wall) return true;
+    if (g.players[i].shield > 0) return false;
+    return has(g.rocks, h) || has(bodies[0], h) || has(bodies[1], h) || same(h, heads[1-i]);
+  });
+
+  g.players.forEach((p, i) => {
+    if (p.shield > 0) p.shield--;
+    if (p.double > 0) p.double--;
+    if (crash[i]) { p.lives--; return; }
+    p.body.unshift(heads[i]);
+    const k = g.items.findIndex(it => same(it, heads[i]));
+    const it = k >= 0 ? g.items.splice(k, 1)[0] : null;
+    if (!eats[i]) p.body.pop();
+    if (!it) return;
+    const x = p.double ? 2 : 1;
+    if (it.type === 'apple') p.score += x;
+    if (it.type === 'gold') p.score += 5 * x;
+    if (it.type === 'shield') p.shield = 50;
+    if (it.type === 'double') p.double = 60;
+    if (it.type === 'apple') {
+      addItem('apple');
+      if (Math.random() < 0.4) addItem(['gold', 'shield', 'double'][Math.floor(Math.random() * 3)], 50);
+    }
+  });
+
+  const [a, b] = g.players;
+  if (a.lives <= 0 || b.lives <= 0) {
+    const w = a.lives !== b.lives ? (a.lives > b.lives ? 0 : 1) : a.score !== b.score ? (a.score > b.score ? 0 : 1) : -1;
+    g.over = w < 0 ? 'تعادل! 🤝' : `${players[w].gender === 'f' ? 'فازت' : 'فاز'} ${players[w].name}! 👑`;
+  } else {
+    crash.forEach((c, i) => { if (c) spawn(g.players[i], i); });
+  }
+
+  g.items = g.items.filter(it => it.life === undefined || --it.life > 0);
+  if (g.tick % 60 === 0 && g.rocks.length < 14) {
+    const c = freeCell();
+    if (c && g.players.every(p => Math.abs(c.x - p.body[0].x) + Math.abs(c.y - p.body[0].y) > 6)) g.rocks.push(c);
+  }
+  if (!g.items.some(it => it.type === 'apple')) addItem('apple');
+  sync();
+}
+
+function turn(i, x, y) {
+  const p = game.players[i];
+  const prev = p.queue.length ? p.queue[p.queue.length - 1] : p.dir;
+  if (p.queue.length < 2 && !(x === -prev.x && y === -prev.y) && !(x === prev.x && y === prev.y))
+    p.queue.push({x, y});
+}
+
+/* ---------- الرسم ---------- */
+// الموقع بين الخطوة السابقة والحالية (القفزة بعد العودة للبداية لا تُرسم)
+function between(a, b, t) {
+  if (!a || Math.abs(a.x - b.x) + Math.abs(a.y - b.y) > 1) a = b;
+  return {x:(a.x + (b.x - a.x) * t) * S + 15, y:(a.y + (b.y - a.y) * t) * S + 15};
+}
+
+function drawSnake(p, i, color, t) {
+  const old = previous && previous[i];
+  const pts = p.body.map((c, k) => between(old && old[k], c, t));
+  ctx.strokeStyle = color; ctx.lineWidth = 24; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  // نمر على مركز كل خانة كي تبقى المنعطفات سليمة، ثم ننهي عند الذيل المتحرك
+  for (let k = 1; k < p.body.length; k++) ctx.lineTo(p.body[k].x*S+15, p.body[k].y*S+15);
+  ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
+  ctx.stroke();
+
+  const h = pts[0];
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(h.x, h.y, 15, 0, 7); ctx.fill();
+  for (const side of [-1, 1]) {
+    const x = h.x + p.dir.x*5 - p.dir.y*side*6, y = h.y + p.dir.y*5 + p.dir.x*side*6;
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 4.5, 0, 7); ctx.fill();
+    ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(x + p.dir.x*2, y + p.dir.y*2, 2.3, 0, 7); ctx.fill();
+  }
+  if (p.shield > 0) {
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(h.x, h.y, 20, 0, 7); ctx.stroke();
+  }
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px system-ui';
+  ctx.fillText(players[i].name, h.x, Math.max(12, h.y - 27));
+}
+
+function banner(text, size) {
+  ctx.fillStyle = '#0008'; ctx.fillRect(0, 230, 600, 140);
+  ctx.fillStyle = '#fff'; ctx.font = `bold ${size}px system-ui`; ctx.fillText(text, 300, 300);
+}
+
+function draw() {
+  ctx.fillStyle = '#121a2e';
+  ctx.fillRect(0, 0, 600, 600);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (!game) return banner('⏳ بانتظار دخول الطرفين', 34);
+  const t = Math.min((now() - stamp) / TICK, 1);
+  ctx.font = '24px system-ui';
+  game.rocks.forEach(r => ctx.fillText(ICONS.rock, r.x*S+15, r.y*S+15));
+  game.items.forEach(it => ctx.fillText(ICONS[it.type], it.x*S+15, it.y*S+15));
+  const colors = colorsFor(players);
+  game.players.forEach((p, i) => drawSnake(p, i, colors[i], t));
+  if (game.paused) banner('⏸ بانتظار عودة الطرفين', 34);
+  else if (game.over) banner(game.over, 46);
+  else if (game.count > 0) banner(String(Math.ceil(game.count / 7)), 70);
+}
+
+function hud() {
+  if (!game) return;
+  const colors = colorsFor(players);
+  game.players.forEach((p, i) => {
+    $('p' + i).textContent = `${players[i].name}: ${p.score}  ${'❤'.repeat(Math.max(p.lives, 0))}`;
+    $('p' + i).style.color = colors[i];
+  });
+  $('again').hidden = !game.over;
+}
+
+function frame() {
+  draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- الاتصال ---------- */
+function sync() {
+  stamp = now();
+  hud();
+  if (conn && conn.open) conn.send({type:'state', game, players});
+}
+
+function wire(c) {
+  conn = c;
+  c.on('open', () => {
+    $('share').hidden = true;
+    say('تم الاتصال! 🎉');
+    if (!host) {
+      conn.send({type:'hello', ...me});
+      conn.send({type:'away', away:document.hidden});
+    }
+  });
+  c.on('data', d => {
+    if (!d) return;
+    if (host && d.type === 'away') away = !!d.away;
+    if (host && d.type === 'hello' && !game) {
+      players = [me, profile(d)];
+      say(`انضم ${players[1].name} إلى التحدي`);
+      newRound();
+    }
+    if (!host && d.type === 'state') {
+      players = d.players.map(profile);
+      // عند كل خطوة جديدة نحتفظ بالمواقع السابقة
+      if (!game || d.game.tick !== game.tick) {
+        previous = game && d.game.tick === game.tick + 1 ? game.players.map(p => p.body) : null;
+        stamp = now();
+      }
+      game = d.game;
+      hud();
+    }
+    if (host && game && d.type === 'turn' && Math.abs(d.x) + Math.abs(d.y) === 1) turn(1, d.x, d.y);
+    if (host && game && d.type === 'again' && game.over) newRound();
+  });
+  c.on('close', () => {
+    clearInterval(timer);
+    say('انقطع الاتصال. حدّثا الصفحة وأنشئا غرفة جديدة');
+  });
+}
+
+function start(isHost) {
+  if (typeof Peer === 'undefined') return say('تعذر تحميل مكتبة الاتصال. تأكد من الإنترنت');
+  host = isHost;
+  if (host) room = Math.random().toString(36).slice(2, 8);
+  say('جاري الاتصال...');
+  peer = host ? new Peer(PREFIX + room) : new Peer();
+  peer.on('open', () => {
+    if (host) {
+      if (conn) return;
+      $('share').hidden = false;
+      say('أرسل الدعوة إلى صديقك وابقَ في هذه الصفحة');
+    } else if (!conn) wire(peer.connect(PREFIX + room, {reliable:true}));
+  });
+  if (host) peer.on('connection', c => {
+    if (conn && conn.open) return c.close();
+    wire(c);
+  });
+  peer.on('error', () => say('تعذر الاتصال. تأكدا أن صفحة صاحب الغرفة مفتوحة ثم حدّثا'));
+  peer.on('disconnected', () => { if (!peer.destroyed) setTimeout(() => peer.reconnect(), 1000); });
+}
+
+$('create').onclick = () => {
+  const name = $('name').value.trim(), gender = $('gender').value;
+  if (!name || !gender) return say('اكتب اسمك واختر الجنس أولاً');
+  me = profile({name, gender});
+  $('setup').hidden = true;
+  start(!room);
+};
+
+$('share').onclick = async () => {
+  const url = location.origin + location.pathname + '?room=' + room;
+  try {
+    if (navigator.share) await navigator.share({title:'تحدي الثعابين', url});
+    else { await navigator.clipboard.writeText(url); say('تم نسخ الرابط'); }
+  } catch (e) { say(url); }
+};
+
+$('again').onclick = () => {
+  if (!conn || !conn.open) return;
+  if (host) newRound(); else conn.send({type:'again'});
+};
+
+/* ---------- التحكم ---------- */
+document.addEventListener('visibilitychange', () => {
+  if (!host && conn && conn.open) conn.send({type:'away', away:document.hidden});
+});
+function input(x, y) {
+  if (!game || !conn || !conn.open) return;
+  if (host) turn(0, x, y); else conn.send({type:'turn', x, y});
+}
+document.querySelectorAll('.pad button').forEach(b =>
+  b.addEventListener('pointerdown', () => input(...b.dataset.d.split(',').map(Number))));
+document.addEventListener('keydown', e => {
+  const k = {ArrowUp:[0,-1], ArrowDown:[0,1], ArrowLeft:[-1,0], ArrowRight:[1,0]}[e.key];
+  if (k) { e.preventDefault(); input(...k); }
+});
+let touch = null;
+$('game').addEventListener('pointerdown', e => touch = {x:e.clientX, y:e.clientY});
+// السحب يستجيب فوراً أثناء حركة الإصبع
+$('game').addEventListener('pointermove', e => {
+  if (!touch) return;
+  const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 14) return;
+  if (Math.abs(dx) > Math.abs(dy)) input(Math.sign(dx), 0); else input(0, Math.sign(dy));
+  touch = {x:e.clientX, y:e.clientY};
+});
+['pointerup', 'pointercancel'].forEach(type => $('game').addEventListener(type, () => touch = null));
+
+frame();
+if (room) { $('create').textContent = '🎮 دخول التحدي'; say('وصلتك دعوة! اكتب اسمك واختر الجنس'); }
+</script>
+</body>
+</html>
